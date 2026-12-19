@@ -1,0 +1,145 @@
+diff --git a/runtime/model/NemoChonk.hpp b/runtime/model/NemoChonk.hpp
+index d81e7257..b6099f40 100644
+--- a/runtime/model/NemoChonk.hpp
++++ b/runtime/model/NemoChonk.hpp
+@@ -8,6 +8,7 @@
+ #include "model/WeightSource.hpp"
+ #include "ops/PagedKv.hpp"
+ 
++#include <array>
+ #include <cstdint>
+ #include <filesystem>
+ #include <memory>
+@@ -69,6 +70,11 @@ public:
+   static constexpr uint32_t maxExternalProposals = 7;
+   static constexpr uint32_t imagePatchPixels = 14;
+   static constexpr uint32_t expertLayers = 29;
++  static constexpr uint32_t hiddenWidth = 3072;
++  // Five evenly-spaced DFlash2 target taps across Nano's 72 layers:
++  // normalized wide-residual readouts entering sparse-attention layers
++  // 5, 21, 39, 57 plus final wide_residual_readout + norm (72).
++  static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
+   static bool isResidentRoot(const std::filesystem::path &root);
+   static bool trunkIsQ8(const std::filesystem::path &directory);
+   static void inspect(const std::filesystem::path &directory, bool vision);
+@@ -129,6 +135,8 @@ public:
+   void clearPage(uint32_t page);
+   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
+   [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
++  void setCaptureHidden(bool enabled);
++  [[nodiscard]] std::span<const uint16_t> capturedHidden(uint32_t rows) const;
+ 
+ private:
+   struct Impl;
+diff --git a/runtime/model/NemoChonk.mm b/runtime/model/NemoChonk.mm
+index bf80a35c..104449a3 100644
+--- a/runtime/model/NemoChonk.mm
++++ b/runtime/model/NemoChonk.mm
+@@ -8,6 +8,7 @@
+ #include "model/WeightImages.hpp"
+ #include "ops/HybridText.hpp"
+ #include "ops/Pixtral.hpp"
++#include "ops/RowCopy.hpp"
+ #include "ops/SparseSelect.hpp"
+ 
+ #import <Foundation/Foundation.h>
+@@ -1575,6 +1576,9 @@ struct NemoChonk::Impl final {
+   MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits, batchDraftLogits;
+   MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
+   MetalBuffer draftFilterRowParams, draftFilterSummaries, draftFilterTgSums, draftFilterCandidates;
++  bool captureHidden = false;
++  MetalBuffer capturedHiddenBuf;
++  std::array<uint32_t, 4> interiorTapPackedIndices{};
+ 
+   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
+        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming)
+@@ -1695,6 +1699,23 @@ struct NemoChonk::Impl final {
+                                    "draft filter cands");
+ 
+     const uint32_t perLanePages = pageCount(context);
++    {
++      uint32_t packed = 0;
++      std::array<uint32_t, 4> found{};
++      uint32_t count = 0;
++      for (uint32_t orig = 0; orig < kLayers.size(); ++orig) {
++        if (kLayers[orig] == 'E') continue;
++        for (uint32_t slot = 0; slot < 4; ++slot) {
++          if (orig == draftTapLayers[slot]) {
++            found[slot] = packed;
++            ++count;
++          }
++        }
++        ++packed;
++      }
++      if (count != 4) throw std::logic_error("failed to resolve NemoChonk draft tap layers");
++      interiorTapPackedIndices = found;
++    }
+     lanes.resize(numLanes);
+     for (uint32_t l = 0; l < numLanes; ++l) {
+       auto &lane = lanes[l];
+@@ -1972,7 +1993,8 @@ struct NemoChonk::Impl final {
+       }
+       pendingWriter = &m.writer;
+     };
+-    for (const auto &layer : weights.layers) {
++    for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
++      const auto &layer = weights.layers[layerIdx];
+       bool inputReady = false;
+       if (layer.ffn && layer.ffn->shortcut) {
+         if (layer.mixer) {
+@@ -1983,6 +2005,19 @@ struct NemoChonk::Impl final {
+           inputReady = true;
+         }
+       }
++      if (captureHidden) {
++        for (uint32_t slot = 0; slot < 4; ++slot) {
++          if (layerIdx == interiorTapPackedIndices[slot]) {
++            if (!inputReady) {
++              emitRead(layer.mixer ? layer.mixer->reader : layer.ffn->reader, text.input);
++              inputReady = true;
++            }
++            ops::RowCopy::add(graph, text.input, {0u, WIDE_WIDTH, 0u}, capturedHiddenBuf,
++                              {0u, 5u * WIDE_WIDTH, slot * WIDE_WIDTH}, totalRows, WIDE_WIDTH);
++            break;
++          }
++        }
++      }
+       if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
+         const auto &ffn = *layer.ffn;
+         const auto &rw = ffn.shortcut->weights;
+@@ -2050,8 +2085,13 @@ struct NemoChonk::Impl final {
+         if (item.options.gpuFilterLogits && item.options.invTemperature > 0.0f) anyGpuFilter = true;
+       }
+     }
++    if (captureHidden) anyReadout = true;
+     if (anyReadout) {
+       emitRead(weights.readout, batchReadout);
++      if (captureHidden) {
++        ops::RowCopy::add(graph, batchReadout, {0u, WIDE_WIDTH, 0u}, capturedHiddenBuf,
++                          {0u, 5u * WIDE_WIDTH, 4u * WIDE_WIDTH}, totalRows, WIDE_WIDTH);
++      }
+     } else if (pendingWriter) {
+       text.write(graph, *pendingWriter, totalRows);
+     }
+@@ -2252,6 +2292,21 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
+ 
+ uint32_t NemoChonk::length(uint32_t lane) const noexcept { return impl_->lanes.at(lane).used; }
+ 
++void NemoChonk::setCaptureHidden(bool enabled) {
++  impl_->captureHidden = enabled;
++  if (enabled && !impl_->capturedHiddenBuf) {
++    const uint64_t bytes = uint64_t{impl_->capacity} * draftTapLayers.size() * WIDE_WIDTH * sizeof(uint16_t);
++    impl_->capturedHiddenBuf = shared(impl_->backend, bytes, "nemochonk captured hidden");
++  }
++}
++
++std::span<const uint16_t> NemoChonk::capturedHidden(uint32_t rows) const {
++  if (!impl_->captureHidden || !impl_->capturedHiddenBuf || rows > impl_->capacity)
++    throw std::invalid_argument("invalid captured hidden read");
++  return {static_cast<const uint16_t *>(impl_->capturedHiddenBuf.contents()),
++          uint64_t{rows} * draftTapLayers.size() * WIDE_WIDTH};
++}
++
+ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
+   auto &lane = impl_->laneAt(0);
+   if (tokens.empty() || tokens.size() > impl_->context - lane.used)
